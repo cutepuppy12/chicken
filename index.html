@@ -1,0 +1,864 @@
+<!DOCTYPE html>
+<html lang="ko">
+
+<head>
+  <meta charset="UTF-8" />
+  <title>Grid Game</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      background: #1a1a2e;
+    }
+
+    canvas {
+      background: #16213e;
+      border: 2px solid #0f3460;
+      display: block;
+      touch-action: none;
+    }
+  </style>
+</head>
+
+<body>
+  <canvas id="game" width="400" height="600"></canvas>
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    const TILE_SIZE = 40;
+    const COLS = canvas.width / TILE_SIZE;  // 10
+    const ROWS = canvas.height / TILE_SIZE; // 15
+    const SAFE_START_ROWS = 5;
+    const START_ROW = 2;
+    const AUTO_SCROLL_SPEED = 0.25;
+    const IDLE_SCROLL_DELAY = 3;
+    const HIGH_SCORE_KEY = 'crossy_high_score';
+
+    const LANE_COLORS = {
+      grass: '#4caf50',
+      road: '#4a4e5a',
+      river: '#2196f3'
+    };
+
+    const CAR_COLORS = ['#ef476f', '#f78c6b', '#06d6a0', '#118ab2', '#ffffff'];
+    const LOG_COLOR = '#8d5524';
+    const TREE_COLOR = '#2e7d32';
+
+    const lanes = [];
+    let highestLaneIndex = -1;
+    let cameraRow = 0;
+    let gameState = 'start'; // 'start' | 'playing' | 'gameOver'
+    let lastTime = 0;
+    let score = 0;
+    let level = 1;
+    let highScore = Number(localStorage.getItem(HIGH_SCORE_KEY)) || 0;
+    let hasMovedForward = false;
+    let idleTimer = 0;
+
+    const startCol = Math.floor(COLS / 2);
+    const player = {
+      x: startCol * TILE_SIZE,
+      row: START_ROW,
+      dir: 'up',
+      jumpTimer: 0
+    };
+
+    function resetGame() {
+      lanes.length = 0;
+      highestLaneIndex = -1;
+      cameraRow = 0;
+      gameState = 'playing';
+      score = 0;
+      level = 1;
+      hasMovedForward = false;
+      idleTimer = 0;
+      player.x = startCol * TILE_SIZE;
+      player.row = START_ROW;
+      player.dir = 'up';
+      player.jumpTimer = 0;
+      updateLanes();
+    }
+
+    function createLaneItems(count, width, color, direction, minSpan) {
+      const span = Math.max(minSpan, count * (width + 40));
+      const spacing = span / count;
+      const offset = Math.random() * spacing;
+      const items = [];
+
+      for (let i = 0; i < count; i++) {
+        let x = (offset + i * spacing) % span - 80;
+        if (direction === -1 && x < -width) x += span;
+        items.push({ x, width, color });
+      }
+      return { items, span };
+    }
+
+    function createLane(index) {
+      const t = (level - 1) / 9;
+      let type = 'grass';
+
+      if (index >= SAFE_START_ROWS) {
+        let hazardStreak = 0;
+        for (let i = lanes.length - 1; i >= 0; i--) {
+          if (lanes[i].type === 'grass') break;
+          hazardStreak += 1;
+        }
+        const maxHazardStreak = 1 + Math.floor(level / 2);
+        const grassChance = 0.55 - t * 0.33;
+
+        if (hazardStreak < maxHazardStreak && Math.random() >= grassChance) {
+          type = Math.random() < 0.5 ? 'road' : 'river';
+        }
+      }
+
+      const lane = { index, type };
+      if (type === 'grass' && index >= SAFE_START_ROWS) {
+        const treeCount = 1 + Math.floor(Math.random() * 3);
+        const trees = new Set();
+        while (trees.size < treeCount) {
+          trees.add(Math.floor(Math.random() * COLS));
+        }
+        lane.trees = [...trees];
+      } else if (type === 'road') {
+        lane.direction = Math.random() < 0.5 ? -1 : 1;
+        lane.speed = 60 + Math.random() * 90;
+        const count = Math.round(1 + t * 2) + Math.floor(Math.random() * 2);
+        const width = 48 + Math.floor(Math.random() * 2) * 16;
+        const color = CAR_COLORS[Math.floor(Math.random() * CAR_COLORS.length)];
+        const minSpan = canvas.width + (240 - t * 160);
+        const { items, span } = createLaneItems(count, width, color, lane.direction, minSpan);
+        lane.cars = items;
+        lane.wrapSpan = span;
+      } else if (type === 'river') {
+        lane.direction = Math.random() < 0.5 ? -1 : 1;
+        lane.speed = 45 + Math.random() * 65;
+        const count = Math.max(1, Math.round(3 - t * 1.5) + Math.floor(Math.random() * 2));
+        const logTiles = (3.5 - t * 1.8) + (Math.random() < 0.5 ? 0 : 0.5);
+        const width = Math.round(logTiles * TILE_SIZE);
+        const { items, span } = createLaneItems(count, width, LOG_COLOR, lane.direction, canvas.width + 180);
+        lane.logs = items;
+        lane.wrapSpan = span;
+      }
+      return lane;
+    }
+
+    function updateLanes() {
+      const minKeepRow = Math.floor(cameraRow) - 2;
+      while (lanes.length > 0 && lanes[0].index < minKeepRow) {
+        lanes.shift();
+      }
+
+      const maxNeededRow = Math.ceil(cameraRow) + ROWS + 2;
+      while (highestLaneIndex < maxNeededRow) {
+        highestLaneIndex += 1;
+        lanes.push(createLane(highestLaneIndex));
+      }
+    }
+
+    updateLanes();
+
+    function tryMove(dCol, dRow) {
+      if (gameState !== 'playing') return;
+
+      if (dCol < 0) player.dir = 'left';
+      else if (dCol > 0) player.dir = 'right';
+      else if (dRow > 0) player.dir = 'up';
+      else if (dRow < 0) player.dir = 'down';
+
+      let nextX = player.x + dCol * TILE_SIZE;
+      const nextRow = player.row + dRow;
+
+      if (nextX < 0 || nextX + TILE_SIZE > canvas.width) return;
+      if (nextRow < Math.floor(cameraRow)) return;
+
+      const targetLane = lanes.find((l) => l.index === nextRow);
+      if (dRow !== 0 && targetLane && targetLane.type !== 'river') {
+        nextX = Math.min(
+          Math.max(0, Math.round(nextX / TILE_SIZE) * TILE_SIZE),
+          canvas.width - TILE_SIZE
+        );
+      }
+
+      const targetCol = Math.round(nextX / TILE_SIZE);
+      if (targetLane && targetLane.trees && targetLane.trees.includes(targetCol)) {
+        return;
+      }
+
+      if (nextX !== player.x || nextRow !== player.row) {
+        player.x = nextX;
+        player.row = nextRow;
+        player.jumpTimer = 0.14;
+
+        if (dRow > 0) {
+          hasMovedForward = true;
+          idleTimer = 0;
+        }
+
+        const currentScore = player.row - START_ROW;
+        if (currentScore > score) {
+          score = currentScore;
+          level = Math.min(10, Math.floor(score / 10) + 1);
+          if (score > highScore) {
+            highScore = score;
+            localStorage.setItem(HIGH_SCORE_KEY, String(highScore));
+          }
+        }
+      }
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
+        e.preventDefault();
+      }
+      if (gameState !== 'playing') {
+        if (e.code === 'Space' && !e.repeat) {
+          resetGame();
+        }
+        return;
+      }
+      if (e.repeat) return;
+
+      switch (e.key) {
+        case 'ArrowLeft':
+        case 'a':
+        case 'A':
+          tryMove(-1, 0);
+          break;
+        case 'ArrowRight':
+        case 'd':
+        case 'D':
+          tryMove(1, 0);
+          break;
+        case 'ArrowUp':
+        case 'w':
+        case 'W':
+          tryMove(0, 1);
+          break;
+        case 'ArrowDown':
+        case 's':
+        case 'S':
+          tryMove(0, -1);
+          break;
+      }
+    });
+
+    let touchStartX = 0;
+    let touchStartY = 0;
+
+    canvas.addEventListener('touchstart', (e) => {
+      const touch = e.touches[0];
+      touchStartX = touch.clientX;
+      touchStartY = touch.clientY;
+    }, { passive: true });
+
+    canvas.addEventListener('touchend', (e) => {
+      if (gameState !== 'playing') {
+        resetGame();
+        return;
+      }
+
+      const touch = e.changedTouches[0];
+      const dx = touch.clientX - touchStartX;
+      const dy = touch.clientY - touchStartY;
+
+      if (Math.hypot(dx, dy) < 20) {
+        return;
+      }
+
+      if (Math.abs(dx) > Math.abs(dy)) {
+        tryMove(dx > 0 ? 1 : -1, 0);
+      } else {
+        tryMove(0, dy > 0 ? -1 : 1);
+      }
+    }, { passive: true });
+
+    function worldRowToScreenY(row) {
+      return canvas.height - (row - cameraRow + 1) * TILE_SIZE;
+    }
+
+    function drawCar(car, y, direction) {
+      const w = car.width;
+      const h = TILE_SIZE - 12;
+      const hw = w / 2;
+      const hh = h / 2;
+      const cx = car.x + hw;
+      const cy = y + TILE_SIZE / 2;
+
+      // 바닥 타원 그림자 (오른쪽 아래로 치우침)
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(cx + 3, cy + hh + 3, hw, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(cx, cy - 2);
+      ctx.scale(direction, 1);
+
+      // 전조등 빛줄기 (반투명 연노랑 사다리꼴, 충돌 판정 미포함)
+      ctx.fillStyle = 'rgba(255, 243, 128, 0.25)';
+      ctx.beginPath();
+      ctx.moveTo(hw, -9);
+      ctx.lineTo(hw + TILE_SIZE, -18);
+      ctx.lineTo(hw + TILE_SIZE, 18);
+      ctx.lineTo(hw, 9);
+      ctx.closePath();
+      ctx.fill();
+
+      // 바퀴 (위아래 모서리 검은 사각형 4개)
+      ctx.fillStyle = '#1d1d1d';
+      ctx.fillRect(-hw + 5, -hh - 1, 8, 5);
+      ctx.fillRect(hw - 13, -hh - 1, 8, 5);
+      ctx.fillRect(-hw + 5, hh + 1, 8, 5);
+      ctx.fillRect(hw - 13, hh + 1, 8, 5);
+
+      // 차체 아래쪽 옆면 (6px)
+      ctx.fillStyle = shadeColor(car.color, -55);
+      ctx.beginPath();
+      ctx.roundRect(-hw, -hh + 6, w, h, 5);
+      ctx.fill();
+
+      // 차체 윗면
+      ctx.fillStyle = car.color;
+      ctx.beginPath();
+      ctx.roundRect(-hw, -hh, w, h, 5);
+      ctx.fill();
+
+      if (w > 54) {
+        // 트럭: 뒤쪽 긴 짐칸(옆면+윗면) + 앞쪽 짧은 운전석
+        ctx.fillStyle = shadeColor('#e9ecef', -45);
+        ctx.beginPath();
+        ctx.roundRect(-hw + 2, -hh + 4, w - 24, h - 4, 3);
+        ctx.fill();
+
+        ctx.fillStyle = '#e9ecef';
+        ctx.beginPath();
+        ctx.roundRect(-hw + 2, -hh + 1, w - 24, h - 5, 3);
+        ctx.fill();
+
+        // 운전석 지붕 2층 블록 (옆면 + 윗면)
+        ctx.fillStyle = shadeColor(car.color, -60);
+        ctx.fillRect(hw - 18, -hh + 5, 10, h - 8);
+        ctx.fillStyle = shadeColor(car.color, -25);
+        ctx.fillRect(hw - 18, -hh + 1, 10, h - 8);
+
+        ctx.fillStyle = '#8ecae6';
+        ctx.fillRect(hw - 7, -hh + 4, 5, h - 8);
+      } else {
+        // 일반 차: 앞뒤 창문 + 지붕 2층 블록 (옆면 + 윗면)
+        ctx.fillStyle = '#8ecae6';
+        ctx.fillRect(10, -hh + 4, 5, h - 8);
+        ctx.fillRect(-15, -hh + 4, 5, h - 8);
+
+        ctx.fillStyle = shadeColor(car.color, -60);
+        ctx.fillRect(-9, -hh + 5, 18, h - 8);
+        ctx.fillStyle = shadeColor(car.color, -25);
+        ctx.fillRect(-9, -hh + 1, 18, h - 8);
+      }
+
+      // 전조등 (앞쪽 끝 밝은 노란 점 2개)
+      ctx.shadowColor = '#ffea00';
+      ctx.shadowBlur = 6;
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(hw - 2, -8, 2.3, 0, Math.PI * 2);
+      ctx.arc(hw - 2, 8, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 후미등 (뒤쪽 끝 빨간 점 2개 + 빛 번짐)
+      ctx.shadowColor = '#ff2a2a';
+      ctx.shadowBlur = 8;
+      ctx.fillStyle = '#ff2a2a';
+      ctx.beginPath();
+      ctx.arc(-hw + 2, -8, 2.2, 0, Math.PI * 2);
+      ctx.arc(-hw + 2, 8, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+
+    function drawLog(log, y) {
+      const x = log.x;
+      const ly = y + 3;
+      const w = log.width;
+      const h = TILE_SIZE - 10;
+      const cy = ly + h / 2;
+
+      // 물 위에 떠 있는 연한 타원 그림자
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+      ctx.beginPath();
+      ctx.ellipse(x + w / 2 + 2, ly + h + 3, w / 2 - 4, 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 주변 물결 (하얀 짧은 선 몇 개)
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.lineWidth = 1.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x - 10, cy - 6);
+      ctx.lineTo(x - 3, cy - 6);
+      ctx.moveTo(x + w + 3, cy + 6);
+      ctx.lineTo(x + w + 10, cy + 6);
+      ctx.moveTo(x + 16, y + 2);
+      ctx.lineTo(x + 28, y + 2);
+      ctx.moveTo(x + w - 28, y + TILE_SIZE - 2);
+      ctx.lineTo(x + w - 16, y + TILE_SIZE - 2);
+      ctx.stroke();
+
+      // 아래쪽 어두운 옆면 (5px)
+      ctx.fillStyle = shadeColor(log.color, -45);
+      ctx.beginPath();
+      ctx.roundRect(x, ly + 5, w, h, 13);
+      ctx.fill();
+
+      // 몸통 윗면 (갈색, 모서리가 많이 둥근 직사각형)
+      ctx.fillStyle = log.color;
+      ctx.beginPath();
+      ctx.roundRect(x, ly, w, h, 13);
+      ctx.fill();
+
+      // 위쪽 가장자리 밝은 갈색 줄 (입체감)
+      ctx.strokeStyle = shadeColor(log.color, 30);
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(x + 12, ly + 4);
+      ctx.lineTo(x + w - 12, ly + 4);
+      ctx.stroke();
+
+      // 나무결 (진한 갈색 가로선 3개)
+      ctx.strokeStyle = shadeColor(log.color, -48);
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x + 16, ly + 10);
+      ctx.lineTo(x + w - 22, ly + 10);
+      ctx.moveTo(x + 22, ly + 16);
+      ctx.lineTo(x + w - 16, ly + 16);
+      ctx.moveTo(x + 18, ly + 22);
+      ctx.lineTo(x + w - 26, ly + 22);
+      ctx.stroke();
+
+      // 양쪽 끝 (밝은 베이지색 타원 단면 + 진한 갈색 나이테 원)
+      for (const endX of [x + 7, x + w - 7]) {
+        ctx.fillStyle = '#e6ccb2';
+        ctx.beginPath();
+        ctx.ellipse(endX, cy, 6, h / 2 - 2, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = shadeColor(log.color, -48);
+        ctx.beginPath();
+        ctx.arc(endX, cy, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function shadeColor(hex, amount) {
+      const num = parseInt(hex.slice(1), 16);
+      const r = Math.min(255, Math.max(0, (num >> 16) + amount));
+      const g = Math.min(255, Math.max(0, ((num >> 8) & 0xff) + amount));
+      const b = Math.min(255, Math.max(0, (num & 0xff) + amount));
+      return `rgb(${r}, ${g}, ${b})`;
+    }
+
+    function drawLanes() {
+      for (let i = 0; i < lanes.length; i++) {
+        const lane = lanes[i];
+        const y = worldRowToScreenY(lane.index);
+        if (y > canvas.height || y + TILE_SIZE + 8 < 0) continue;
+
+        if (lane.type === 'grass') {
+          // 칸별 체크무늬 풀밭 (윗면)
+          for (let c = 0; c < COLS; c++) {
+            const tileColor = (lane.index + c) % 2 === 0
+              ? LANE_COLORS.grass
+              : shadeColor(LANE_COLORS.grass, -10);
+            ctx.fillStyle = tileColor;
+            ctx.fillRect(c * TILE_SIZE, y, TILE_SIZE, TILE_SIZE);
+          }
+
+          // 왼쪽/위 빛 하이라이트
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+          ctx.fillRect(0, y, canvas.width, 2);
+
+          // 아래쪽 줄이 도로/강이면 풀밭 옆면(7px)을 그려 한 단 높아 보이게
+          const belowLane = lanes[i - 1];
+          if (belowLane && belowLane.type !== 'grass') {
+            ctx.fillStyle = shadeColor(LANE_COLORS.grass, -55);
+            ctx.fillRect(0, y + TILE_SIZE, canvas.width, 7);
+          }
+
+          if (lane.trees) {
+            for (const col of lane.trees) {
+              const tx = col * TILE_SIZE + TILE_SIZE / 2;
+              const ty = y + TILE_SIZE / 2;
+
+              // 바닥 타원 그림자
+              ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+              ctx.beginPath();
+              ctx.ellipse(tx + 3, ty + 13, 13, 5, 0, 0, Math.PI * 2);
+              ctx.fill();
+
+              // 갈색 기둥 (옆면 + 앞면)
+              ctx.fillStyle = shadeColor('#6d4c41', -40);
+              ctx.fillRect(tx - 5, ty + 5, 10, 8);
+              ctx.fillStyle = '#6d4c41';
+              ctx.fillRect(tx - 5, ty + 2, 10, 7);
+
+              // 초록 정사각형 잎 3층 (위로 갈수록 작아짐)
+              const layers = [
+                { size: 24, dy: -8, shade: 0 },
+                { size: 18, dy: -14, shade: 10 },
+                { size: 12, dy: -19, shade: 22 }
+              ];
+              for (const layer of layers) {
+                const hs = layer.size / 2;
+                ctx.fillStyle = shadeColor(TREE_COLOR, -40);
+                ctx.fillRect(tx - hs, ty + layer.dy + 4, layer.size, layer.size - 4);
+                ctx.fillStyle = shadeColor(TREE_COLOR, layer.shade);
+                ctx.fillRect(tx - hs, ty + layer.dy, layer.size, layer.size - 4);
+              }
+            }
+          }
+        } else if (lane.type === 'road') {
+          ctx.fillStyle = LANE_COLORS.road;
+          ctx.fillRect(0, y, canvas.width, TILE_SIZE);
+
+          ctx.fillStyle = shadeColor(LANE_COLORS.road, -22);
+          ctx.fillRect(0, y + TILE_SIZE - 4, canvas.width, 4);
+
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+          for (let c = 0; c < COLS; c++) {
+            ctx.fillRect(c * TILE_SIZE + 12, y + TILE_SIZE / 2 - 2, 16, 4);
+          }
+
+          for (const car of lane.cars) {
+            drawCar(car, y, lane.direction);
+          }
+        } else if (lane.type === 'river') {
+          ctx.fillStyle = LANE_COLORS.river;
+          ctx.fillRect(0, y, canvas.width, TILE_SIZE);
+
+          // 위쪽 경계 그림자 띠 (풀밭보다 낮아 보이게)
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+          ctx.fillRect(0, y, canvas.width, 8);
+
+          for (const log of lane.logs) {
+            drawLog(log, y);
+          }
+        }
+      }
+    }
+
+    function drawGrid() {
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.05)';
+      ctx.lineWidth = 1;
+
+      for (let c = 0; c <= COLS; c++) {
+        const x = c * TILE_SIZE;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, canvas.height);
+        ctx.stroke();
+      }
+
+      for (const lane of lanes) {
+        const y = worldRowToScreenY(lane.index);
+        if (y > canvas.height || y + TILE_SIZE < 0) continue;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(canvas.width, y);
+        ctx.stroke();
+      }
+    }
+
+    function drawChickenShape() {
+      // 1. 주황 다리 2개 (발이 아래쪽 y = 16 에 닿도록)
+      ctx.fillStyle = '#f77f00';
+      ctx.fillRect(-6, 10, 3, 6);
+      ctx.fillRect(-7, 14, 5, 2);
+      ctx.fillRect(3, 10, 3, 6);
+      ctx.fillRect(2, 14, 5, 2);
+
+      // 2. 흰 몸통 (세로로 긴 블록, 옆면 입체감 포함)
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.roundRect(-11, -12, 22, 23, 4);
+      ctx.fill();
+
+      // 몸통 옆면/아랫면 어두운 음영 (3D 블록 느낌)
+      ctx.fillStyle = '#dcdcdc';
+      ctx.beginPath();
+      ctx.roundRect(-11, 7, 22, 4, [0, 0, 4, 4]);
+      ctx.fill();
+
+      ctx.fillStyle = '#e6e6e6';
+      ctx.beginPath();
+      ctx.roundRect(7, -12, 4, 23, [0, 4, 4, 0]);
+      ctx.fill();
+
+      // 3. 몸통 양옆에 작은 흰 날개
+      ctx.fillStyle = '#f5f5f5';
+      ctx.beginPath();
+      ctx.roundRect(-13, -1, 3, 9, 1.5);
+      ctx.fill();
+      ctx.fillStyle = '#d5d5d5';
+      ctx.fillRect(-13, 6, 3, 2);
+
+      ctx.fillStyle = '#e2e2e2';
+      ctx.beginPath();
+      ctx.roundRect(10, -1, 3, 9, 1.5);
+      ctx.fill();
+      ctx.fillStyle = '#c8c8c8';
+      ctx.fillRect(10, 6, 3, 2);
+
+      // 4. 얼굴 (검은 눈 2개, 가운데 주황 부리, 부리 아래 빨간 고기수염)
+      ctx.fillStyle = '#1d1d1d';
+      ctx.beginPath();
+      ctx.arc(-5, -6, 1.8, 0, Math.PI * 2);
+      ctx.arc(5, -6, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#f77f00';
+      ctx.beginPath();
+      ctx.roundRect(-3, -4, 6, 4, 1);
+      ctx.fill();
+
+      ctx.fillStyle = '#e63946';
+      ctx.beginPath();
+      ctx.roundRect(-2, 0, 4, 3.5, 1);
+      ctx.fill();
+
+      // 5. 머리 위 빨간 볏
+      ctx.fillStyle = '#e63946';
+      ctx.beginPath();
+      ctx.roundRect(-3, -18, 6, 6, [2, 2, 0, 0]);
+      ctx.fill();
+      ctx.fillStyle = '#c92a37';
+      ctx.fillRect(1, -18, 2, 6);
+    }
+
+    function drawPlayer() {
+      const jumpProgress = Math.sin((player.jumpTimer / 0.14) * Math.PI);
+      const jumpLift = jumpProgress * 14;
+      const shadowScale = 1 - jumpProgress * 0.35;
+      const cx = player.x + TILE_SIZE / 2;
+      const cy = worldRowToScreenY(player.row) + TILE_SIZE / 2;
+      const tilt = player.dir === 'left'
+        ? -10 * (Math.PI / 180)
+        : player.dir === 'right'
+          ? 10 * (Math.PI / 180)
+          : 0;
+
+      // 바닥 타원 그림자 (발밑 바닥에 남고, 점프하면 작아짐)
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(cx + 1, cy + 16, 11 * shadowScale, 4.5 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 점프 시 몸 전체가 위로 떴다가 내려옴 (좌우 이동 시 약 10도 기울기)
+      ctx.save();
+      ctx.translate(cx, cy - jumpLift);
+      ctx.rotate(tilt);
+      drawChickenShape();
+      ctx.restore();
+    }
+
+    function moveWrappedItems(items, direction, speed, wrapSpan, dt) {
+      for (const item of items) {
+        item.x += direction * speed * dt;
+        if (direction === 1 && item.x > canvas.width) {
+          item.x -= wrapSpan;
+        } else if (direction === -1 && item.x + item.width < 0) {
+          item.x += wrapSpan;
+        }
+      }
+    }
+
+    function getSpeedMultiplier() {
+      return 0.5 + (level - 1) * 0.14;
+    }
+
+    function checkCollisions(dt, speedMult) {
+      const lane = lanes.find((l) => l.index === player.row);
+      if (!lane) return;
+
+      if (lane.type === 'road') {
+        const padding = 4;
+        const px = player.x + padding;
+        const pw = TILE_SIZE - padding * 2;
+        for (const car of lane.cars) {
+          if (px < car.x + car.width && px + pw > car.x) {
+            gameState = 'gameOver';
+            return;
+          }
+        }
+      } else if (lane.type === 'river') {
+        const centerX = player.x + TILE_SIZE / 2;
+        const onLog = lane.logs.some(
+          (log) => centerX >= log.x && centerX <= log.x + log.width
+        );
+        if (!onLog) {
+          gameState = 'gameOver';
+          return;
+        }
+        player.x += lane.direction * lane.speed * speedMult * dt;
+        if (player.x < 0 || player.x + TILE_SIZE > canvas.width) {
+          gameState = 'gameOver';
+        }
+      }
+    }
+
+    function update(dt) {
+      if (gameState !== 'playing') return;
+
+      if (player.jumpTimer > 0) {
+        player.jumpTimer = Math.max(0, player.jumpTimer - dt);
+      }
+
+      const speedMult = getSpeedMultiplier();
+      for (const lane of lanes) {
+        if (lane.type === 'road') {
+          moveWrappedItems(lane.cars, lane.direction, lane.speed * speedMult, lane.wrapSpan, dt);
+        } else if (lane.type === 'river') {
+          moveWrappedItems(lane.logs, lane.direction, lane.speed * speedMult, lane.wrapSpan, dt);
+        }
+      }
+
+      if (hasMovedForward) {
+        idleTimer += dt;
+        if (idleTimer >= IDLE_SCROLL_DELAY) {
+          cameraRow += AUTO_SCROLL_SPEED * dt;
+        }
+      }
+
+      const targetCameraRow = Math.max(cameraRow, player.row - 3);
+      cameraRow += (targetCameraRow - cameraRow) * 0.2;
+      if (Math.abs(targetCameraRow - cameraRow) < 0.005) {
+        cameraRow = targetCameraRow;
+      }
+
+      if (worldRowToScreenY(player.row) >= canvas.height) {
+        gameState = 'gameOver';
+        return;
+      }
+
+      updateLanes();
+      checkCollisions(dt, speedMult);
+    }
+
+    function drawHUD() {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+      ctx.fillRect(10, 10, 130, 52);
+      ctx.fillRect(canvas.width - 105, 10, 95, 32);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 16px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`점수: ${score}`, 20, 16);
+      ctx.fillText(`최고: ${highScore}`, 20, 38);
+
+      ctx.textAlign = 'right';
+      ctx.fillText(`레벨: ${level}`, canvas.width - 20, 18);
+    }
+
+    function drawStartScreen(timestamp) {
+      ctx.fillStyle = LANE_COLORS.grass;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // 타이틀
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 40px sans-serif';
+      ctx.fillText('길건너 친구들', canvas.width / 2, 95);
+
+      ctx.fillStyle = '#ffd166';
+      ctx.font = 'bold 18px sans-serif';
+      ctx.fillText(`최고 점수: ${highScore}`, canvas.width / 2, 140);
+
+      // 가운데 큰 닭 캐릭터
+      ctx.save();
+      ctx.translate(canvas.width / 2, 235);
+      ctx.scale(3.2, 3.2);
+      drawChickenShape();
+      ctx.restore();
+
+      // 깜빡이는 시작 안내 문구
+      const blinkAlpha = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(timestamp * 0.004));
+      ctx.fillStyle = `rgba(255, 255, 255, ${blinkAlpha.toFixed(2)})`;
+      ctx.font = 'bold 18px sans-serif';
+      ctx.fillText('스페이스바 또는 화면을 터치하면 시작!', canvas.width / 2, 340);
+
+      // 방법 설명 박스
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+      ctx.beginPath();
+      ctx.roundRect(28, 385, canvas.width - 56, 155, 12);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '15px sans-serif';
+      ctx.textAlign = 'left';
+      const lines = [
+        '· 방향키(WASD)로 한 칸씩 이동',
+        '· 자동차에 부딪히면 게임 오버',
+        '· 강에서는 통나무를 밟고 건너기',
+        '· 멀리 갈수록 점수 UP, 점점 어려워져요!'
+      ];
+      lines.forEach((line, i) => {
+        ctx.fillText(line, 48, 418 + i * 30);
+      });
+    }
+
+    function drawGameOver() {
+      if (gameState !== 'gameOver') return;
+
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      ctx.font = 'bold 36px sans-serif';
+      ctx.fillText('게임 오버', canvas.width / 2, canvas.height / 2 - 40);
+
+      ctx.font = '22px sans-serif';
+      ctx.fillText(`점수: ${score}`, canvas.width / 2, canvas.height / 2 + 8);
+
+      ctx.font = '16px sans-serif';
+      ctx.fillStyle = '#ffd166';
+      ctx.fillText('스페이스바로 다시 시작', canvas.width / 2, canvas.height / 2 + 52);
+    }
+
+    function loop(timestamp) {
+      const dt = lastTime ? Math.min((timestamp - lastTime) / 1000, 0.05) : 0;
+      lastTime = timestamp;
+
+      update(dt);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (gameState === 'start') {
+        drawStartScreen(timestamp);
+      } else {
+        drawLanes();
+        drawGrid();
+        drawPlayer();
+        drawHUD();
+        drawGameOver();
+      }
+      requestAnimationFrame(loop);
+    }
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+
+</html>
